@@ -69,10 +69,11 @@ export function AuthProvider({children}: {children: ReactNode}) {
     catch (error: any) { if (error.code !== 'auth/user-not-found') throw error; }
   }
   async function logout() {
-    await identity.logout();
+    // Sign the user out in the UI first: a stale or failed sign-out call must never leave the session visible.
+    setUser(null);
     queryClient.clear();
     setEntryRole(null);
-    if (!identity.current()) setUser(null);
+    await identity.logout();
   }
   async function setRole(role: Exclude<Role, 'admin'>, phone?: string) {
     const uid = identity.current()?.uid;
