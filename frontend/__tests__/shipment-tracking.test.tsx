@@ -106,3 +106,18 @@ test('switching orders cancels the previous order source and ignores its late fi
  view.rerender(<ShipmentTracking order={{...order('in_transit'),order_id:'OTHER-ORDER'}}/>);
  expect(cancel).toHaveBeenCalledTimes(1);act(()=>send(fix));expect(api).not.toHaveBeenCalled();expect(view.queryByText('Stop sharing my delivery location')).toBeNull();
 });
+test('location upload and watcher failures surface actionable errors',async()=>{
+ (api as jest.Mock).mockRejectedValueOnce(new Error('offline'));
+ (watchShipmentLocation as jest.Mock).mockImplementationOnce(send=>{send(fix);return Promise.resolve(jest.fn());});
+ const uploadFailure=render(<ShipmentTracking order={order('in_transit')}/>);
+ fireEvent.press(uploadFailure.getByText('Share my delivery location'));
+ await waitFor(()=>expect(uploadFailure.getByRole('alert')).toBeTruthy());
+ expect(uploadFailure.getByText('Unable to connect. Check your internet connection and try again.')).toBeTruthy();
+ uploadFailure.unmount();
+
+ (watchShipmentLocation as jest.Mock).mockRejectedValueOnce(new Error('offline'));
+ const watcherFailure=render(<ShipmentTracking order={order('in_transit')}/>);
+ fireEvent.press(watcherFailure.getByText('Share my delivery location'));
+ await waitFor(()=>expect(watcherFailure.getByRole('alert')).toBeTruthy());
+ expect(watcherFailure.getByText('Unable to connect. Check your internet connection and try again.')).toBeTruthy();
+});

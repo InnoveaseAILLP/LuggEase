@@ -23,6 +23,9 @@ async function setup() {
   await act(async () => {await callback();});
   return hook;
 }
+test('useAuth rejects calls outside the provider',()=>{
+  expect(()=>renderHook(()=>useAuth())).toThrow('useAuth outside provider');
+});
 test('registration sends normalized identity and does not create a backend profile before verification', async () => {
   const {result}=await setup();
   await act(async () => {await result.current.registerEmail(' Alice ',' Alice@Example.com ','password123');});
@@ -56,6 +59,27 @@ test('a failed session restore finishes loading with no protected user', async (
 test('password reset hides unknown-account errors', async () => {
   const {result}=await setup();mocked.reset.mockRejectedValue({code:'auth/user-not-found'});
   await act(async () => {await expect(result.current.resetPassword('alice@example.com')).resolves.toBeUndefined();});
+});
+
+test('verified sign-in, Google sign-in and role updates refresh the matching identity', async () => {
+  const {result}=await setup();
+  mocked.current.mockReturnValue({emailVerified:true,uid:'one'} as any);
+  mocked.login.mockResolvedValue(undefined);
+  mocked.google.mockResolvedValue(undefined);
+  await act(async () => {await result.current.loginEmail(' Alice@Example.com ','password123');});
+  expect(mocked.login).toHaveBeenCalledWith('alice@example.com','password123');
+  await act(async () => {await result.current.loginGoogle();});
+  await act(async () => {await result.current.setRole('partner','9876543210');});
+  expect(mocked.google).toHaveBeenCalled();
+  expect(api).toHaveBeenCalledWith('/auth/role',{body:{role:'partner',phone:'9876543210'}});
+  await act(async () => {await expect(result.current.resetPassword('not-an-email')).rejects.toThrow('valid email');});
+});
+test('synchronous identity errors are normalized by friendly auth actions',async()=>{
+ const {result}=await setup();
+ mocked.verify.mockImplementationOnce(()=>{throw new Error('private provider details');});
+ await act(async()=>{
+  await expect(result.current.resendVerification()).rejects.toThrow('We couldn’t complete that action');
+ });
 });
 
 test('a profile response from an old account cannot replace the new account', async () => {

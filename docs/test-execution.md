@@ -269,3 +269,10 @@ Typecheck, lint and all 156 tests (28 suites) passed. Web, Android and iOS relea
 ### System integration rerun — 17 November 2026
 
 131 API tests and 169 app tests passed, along with a separate real HTTP frontend-client-to-FastAPI tracking integration scenario. Reproduced and fixed stale watcher retention when switching orders. Sharing success now requires a receipt and matching stored report; equivalent serialized timestamps compare correctly. Typecheck, lint and web/Android/iOS release builds passed. Web release e6bee8142e3be710 deployed. No production order/payment/location records were modified. Real phone GPS receipt remains an open acceptance check. Full scope, limitations and reproducible commands: [system-integration-test-2026-11-17.md](system-integration-test-2026-11-17.md).
+
+
+## Admin fleet review fixes and production release — 16 December 2026
+
+Code review corrected the maintenance form's India-local default date, orders maintenance history by service date, and rejects a next-service odometer lower than the current reading. Focused frontend admin tests: 9 passed; fleet API integration test: 1 passed. TypeScript, changed-file ESLint and the production web build passed.
+
+Built from `origin/master` (`ba36099644a4def8a54653b20ff16c8bb0371916`) with the reviewed fixes. Cloud Run image build `f6750fd9-9400-4eed-a4fb-a54155ce8ed4` deployed as revision `luggease-api-00023-xq4`, serving 100% traffic. Firebase Hosting deployment completed for `luggease-innovease`; `https://luggease.innovease-ai.in` returned 200, and the live `index.html` plus JavaScript/CSS assets matched the tested release build. Anonymous `GET /api/admin/fleet` through the gateway returned 401 as expected. No real payment or settlement was initiated.

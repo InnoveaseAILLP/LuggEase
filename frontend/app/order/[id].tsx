@@ -284,7 +284,7 @@ export default function OrderDetail() {
       </Modal>
 
       <Modal visible={assignOpen} transparent animationType="slide" onRequestClose={() => setAssignOpen(false)}>
-        <Pressable style={s.backdrop} onPress={() => setAssignOpen(false)} />
+        <Pressable testID="assign-modal-backdrop" style={s.backdrop} onPress={() => setAssignOpen(false)} />
         <View style={[s.sheet, { paddingBottom: insets.bottom + space.md }]}>
           <View style={s.handle} />
           <Text style={s.sheetTitle}>Assign approved partner</Text>

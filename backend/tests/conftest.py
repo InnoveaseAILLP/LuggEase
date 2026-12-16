@@ -6,6 +6,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 for key, value in {
     'MONGO_URL':'mongodb://127.0.0.1:27017', 'DB_NAME':'luggease_unit_test',
     'APP_ENV':'test', 'APP_VERSION':'test', 'JWT_SECRET':'test-secret-with-at-least-32-characters',
+    'PUBLIC_API_BASE_URL':'http://test',
     'ADMIN_EMAIL':'admin@example.com', 'ADMIN_PASSWORD':'local-test-password',
     'ALLOW_LEGACY_AUTH':'false', 'FIREBASE_PROJECT_ID':'demo-luggease',
     'SUPPLIER_NAME':'Test supplier', 'SUPPLIER_GSTIN':'29ABCDE1234F1Z5',

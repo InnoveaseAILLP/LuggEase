@@ -14,6 +14,8 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, List, Literal, Optional
+from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 import bcrypt
 import httpx
@@ -23,9 +25,9 @@ from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, Response
 from motor.motor_asyncio import AsyncIOMotorClient
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 from pymongo import ASCENDING, DESCENDING, IndexModel
-from pymongo.errors import DuplicateKeyError
+from pymongo.errors import DuplicateKeyError, PyMongoError
 from firebase_identity import verify_identity
 import google_places
 from rate_limit import enforce_rate_limit
@@ -61,6 +63,8 @@ SUPPLIER = {
 APP_ENV = os.environ["APP_ENV"]
 APP_VERSION = os.environ["APP_VERSION"]
 COMMISSION_RATE = 0.05
+FLEET_RESERVATION_HOLD_MINUTES = 15
+DEFAULT_PRODUCTION_PUBLIC_API_BASE_URL = "https://luggease-4oe2nqwp.uc.gateway.dev"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
@@ -94,6 +98,12 @@ INDEXES: dict[str, list[IndexModel]] = {
     "fleet_vehicles": [
         IndexModel([("vehicle_id", ASCENDING)], name="vehicle_id", unique=True),
         IndexModel([("registration_number", ASCENDING)], name="registration_number", unique=True),
+    ],
+    "fleet_reservations": [
+        IndexModel([("vehicle_id", ASCENDING), ("move_date", ASCENDING), ("time_slot", ASCENDING)],
+                   name="vehicle_schedule", unique=True),
+        IndexModel([("order_id", ASCENDING)], name="reservation_order", unique=True),
+        IndexModel([("status", ASCENDING), ("expires_at", ASCENDING)], name="reservation_expiry"),
     ],
     "counters": [IndexModel([("key", ASCENDING)], name="key", unique=True)],
 }
@@ -307,7 +317,8 @@ def apply_coupon(code: Optional[str], subtotal: float, category: str):
     return r2(disc), code.strip().upper(), c["desc"]
 
 
-def compute_quote(q: QuoteRequest, with_options: bool = True) -> dict:
+def compute_quote(q: QuoteRequest, with_options: bool = True,
+                  available_vehicle_keys: Optional[set[str]] = None) -> dict:
     if q.pickup_state not in INDIAN_STATES or q.drop_state not in INDIAN_STATES:
         raise HTTPException(400, "Choose a supported pickup state to continue.")
     if q.service_category not in CATEGORY_KEYS:
@@ -329,12 +340,18 @@ def compute_quote(q: QuoteRequest, with_options: bool = True) -> dict:
     min_idx = max([VEHICLE_KEYS.index(ITEM_MAP[i.key].get("min_vehicle", "two_wheeler")) for i in q.items] + [0])
     if heavy_kg > 0:
         min_idx = max(min_idx, 1)
-    eligible = [v for i, v in enumerate(VEHICLES) if i >= min_idx and v["max_kg"] >= total_kg]
+    eligible = [v for i, v in enumerate(VEHICLES)
+                if i >= min_idx and v["max_kg"] >= total_kg
+                and (available_vehicle_keys is None or v["key"] in available_vehicle_keys)]
     if not eligible:
+        if available_vehicle_keys is not None:
+            raise HTTPException(409, "No fleet vehicle is available for this load and pickup time.")
         raise HTTPException(400, "Load exceeds 3500 kg. Please split into multiple bookings.")
     if q.vehicle_key:
         vehicle = next((v for v in eligible if v["key"] == q.vehicle_key), None)
         if not vehicle:
+            if available_vehicle_keys is not None:
+                raise HTTPException(409, "The selected vehicle is unavailable for this load and pickup time.")
             raise HTTPException(400, "Selected vehicle is too small for this load")
     else:
         vehicle = eligible[0]
@@ -697,6 +714,147 @@ class DistanceBody(BaseModel):
     time_slot: Optional[str] = None
 
 
+def fleet_schedule(body: QuoteRequest) -> tuple[str, str, datetime]:
+    departure = departure_at(body.move_date, body.time_slot)
+    local_departure = departure.astimezone(ZoneInfo("Asia/Kolkata"))
+    slot = body.time_slot or "Now"
+    if slot == "Now":
+        slot = f"Now-{local_departure:%H:%M}"
+    return local_departure.strftime("%d-%m-%Y"), slot, departure
+
+
+async def available_fleet_vehicles(body: QuoteRequest, vehicle_key: Optional[str] = None) -> list[dict]:
+    move_date, time_slot, _ = fleet_schedule(body)
+    now = iso(now_utc())
+    active_orders = await db.orders.find(
+        {"status": {"$in": ["assigned", "picked_up", "in_transit"]}, "is_test": {"$ne": True}},
+        {"_id": 0, "order_id": 1},
+    ).to_list(1000)
+    active_order_ids = [order["order_id"] for order in active_orders]
+    busy_reservations = await db.fleet_reservations.find(
+        {"order_id": {"$in": active_order_ids}, "status": "confirmed"},
+        {"_id": 0, "vehicle_id": 1},
+    ).to_list(1000) if active_order_ids else []
+    busy_vehicle_ids = {reservation["vehicle_id"] for reservation in busy_reservations}
+    vehicles = await db.fleet_vehicles.find(
+        {"vehicle_type": {"$in": VEHICLE_KEYS}, "status": {"$in": ["available", None]}},
+        {"_id": 0},
+    ).sort("created_at", 1).to_list(500)
+    available = []
+    for vehicle in vehicles:
+        key = vehicle["vehicle_type"]
+        if vehicle_key and key != vehicle_key:
+            continue
+        due_km = max(
+            (entry["next_service_due_km"] for entry in vehicle.get("maintenance_logs", [])
+             if entry.get("next_service_due_km") is not None),
+            default=None,
+        )
+        if due_km is not None and vehicle.get("odometer_km", 0) >= due_km:
+            continue
+        partner_id = vehicle.get("partner_id")
+        if partner_id:
+            partner = await db.users.find_one(
+                {"user_id": partner_id, "role": "partner", "partner_status": "approved"},
+                {"_id": 0, "partner_profile.vehicle_type": 1},
+            )
+            partner_vehicle = ((partner or {}).get("partner_profile") or {}).get("vehicle_type")
+            if not partner_vehicle or not vehicle_ok(partner_vehicle, key):
+                continue
+        if vehicle["vehicle_id"] in busy_vehicle_ids:
+            continue
+        reservation = await db.fleet_reservations.find_one({
+            "vehicle_id": vehicle["vehicle_id"],
+            "move_date": move_date,
+            "time_slot": time_slot,
+            "$or": [
+                {"status": "confirmed"},
+                {"status": "held", "expires_at": {"$gt": now}},
+            ],
+        }, {"_id": 0, "order_id": 1})
+        if not reservation:
+            available.append(vehicle)
+    return available
+
+
+async def reserve_fleet_vehicle(body: QuoteRequest, order_id: str, customer_id: str, vehicle_key: str) -> dict:
+    move_date, time_slot, departure = fleet_schedule(body)
+    candidates = await available_fleet_vehicles(body, vehicle_key)
+    for vehicle in candidates:
+        expires_at = iso(now_utc() + timedelta(minutes=FLEET_RESERVATION_HOLD_MINUTES))
+        reservation = {
+            "vehicle_id": vehicle["vehicle_id"],
+            "vehicle_type": vehicle["vehicle_type"],
+            "linked_partner_id": vehicle.get("partner_id"),
+            "order_id": order_id,
+            "customer_id": customer_id,
+            "move_date": move_date,
+            "time_slot": time_slot,
+            "departure_at": iso(departure),
+            "status": "held",
+            "expires_at": expires_at,
+            "created_at": iso(now_utc()),
+            "updated_at": iso(now_utc()),
+        }
+        replace = await db.fleet_reservations.update_one(
+            {
+                "vehicle_id": vehicle["vehicle_id"], "move_date": move_date, "time_slot": time_slot,
+                "$or": [
+                    {"status": "released"},
+                    {"status": "held", "expires_at": {"$lte": iso(now_utc())}},
+                ],
+            },
+            {"$set": reservation},
+        )
+        if replace.modified_count:
+            return reservation
+        try:
+            await db.fleet_reservations.insert_one(reservation)
+            return reservation
+        except DuplicateKeyError:
+            continue
+    raise HTTPException(409, "All suitable fleet vehicles were just booked. Refresh the quote and choose another pickup time.")
+
+
+async def fleet_reservation(order_id: str) -> Optional[dict]:
+    reservation = await db.fleet_reservations.find_one({"order_id": order_id}, {"_id": 0})
+    if reservation and reservation.get("status") == "held" and reservation.get("expires_at", "") <= iso(now_utc()):
+        return None
+    if reservation and reservation.get("status") not in ("held", "confirmed"):
+        return None
+    return reservation
+
+
+async def confirm_fleet_reservation(order_id: str) -> bool:
+    now = iso(now_utc())
+    result = await db.fleet_reservations.update_one(
+        {"order_id": order_id, "status": "held", "expires_at": {"$gt": now}},
+        {"$set": {"status": "confirmed", "updated_at": now}, "$unset": {"expires_at": ""}},
+    )
+    if result.modified_count:
+        return True
+    return await db.fleet_reservations.find_one(
+        {"order_id": order_id, "status": "confirmed"}, {"_id": 1}
+    ) is not None
+
+
+async def extend_fleet_reservation(order_id: str, minutes: int) -> bool:
+    now = now_utc()
+    result = await db.fleet_reservations.update_one(
+        {"order_id": order_id, "status": "held", "expires_at": {"$gt": iso(now)}},
+        {"$set": {"expires_at": iso(now + timedelta(minutes=minutes)), "updated_at": iso(now)}},
+    )
+    return result.modified_count == 1
+
+
+async def release_fleet_reservation(order_id: str, reason: str) -> None:
+    await db.fleet_reservations.update_one(
+        {"order_id": order_id, "status": {"$in": ["held", "confirmed"]}},
+        {"$set": {"status": "released", "release_reason": reason, "updated_at": iso(now_utc())},
+         "$unset": {"expires_at": ""}},
+    )
+
+
 @api.post("/geo/distance")
 async def distance(body: DistanceBody, response: Response, user=Depends(current_user)):
     response.headers["Cache-Control"] = "private, no-store"
@@ -705,10 +863,13 @@ async def distance(body: DistanceBody, response: Response, user=Depends(current_
 
 
 async def routed_quote(body: QuoteRequest):
-    departure = departure_at(body.move_date, body.time_slot)
+    _, _, departure = fleet_schedule(body)
     route = await road_route(f"{body.pickup_address}, {body.pickup_state}, India",
         f"{body.drop_address}, {body.drop_state}, India", body.extra_stops, departure)
-    quote = compute_quote(body.model_copy(update={"distance_km": route["distance_km"]}))
+    inventory = await available_fleet_vehicles(body)
+    available_keys = {vehicle["vehicle_type"] for vehicle in inventory}
+    quote = compute_quote(body.model_copy(update={"distance_km": route["distance_km"]}),
+                          available_vehicle_keys=available_keys)
     quote["route"] = route
     quote["delivery_estimate"] = delivery_window(departure, route["duration_seconds"], quote["hours"])
     return quote
@@ -745,8 +906,18 @@ async def create_order(body: QuoteRequest, user=Depends(require_role("customer")
     agreement = await validate_booking_agreement(body, user)
     q = agreement["quote"]
     n = now_utc()
+    order_id = f"LE{n.strftime('%y%m%d')}{uuid.uuid4().hex[:6].upper()}"
+    try:
+        await reserve_fleet_vehicle(body, order_id, user["user_id"], q["vehicle"]["key"])
+    except HTTPException:
+        if agreement.get("agreement_id"):
+            await db.transfer_agreements.update_one(
+                {"agreement_id": agreement["agreement_id"], "status": "reviewed"},
+                {"$unset": {"used_at": ""}},
+            )
+        raise
     order = {
-        "order_id": f"LE{n.strftime('%y%m%d')}{uuid.uuid4().hex[:6].upper()}",
+        "order_id": order_id,
         "customer_id": user["user_id"], "customer_name": user.get("name"), "customer_email": user["email"],
         "customer_phone": user.get("phone"), "customer_gstin": (body.customer_gstin or "").strip().upper() or None,
         "pickup_address": body.pickup_address, "drop_address": body.drop_address,
@@ -756,12 +927,17 @@ async def create_order(body: QuoteRequest, user=Depends(require_role("customer")
         "move_date": body.move_date, "time_slot": body.time_slot, "extra_stops": q["extra_stops"],
         "service_category": body.service_category, "pickup_otp": f"{secrets.randbelow(10000):04d}",
         "rating": None, "quote": q, "delivery_estimate": q.get("delivery_estimate"),
+        "fleet_reserved": True,
         "agreement_id": agreement["agreement_id"], "requires_pickup_signatures": True, "requires_delivery_signature": True, "status": "pending_payment", "partner_id": None,
         "partner_name": None, "invoice_no": None, "payment": None, "payment_plan": payment_plan(q["grand_total"]), "payments": [],
         "timeline": [{"status": "pending_payment", "at": iso(n)}],
         "created_at": iso(n), "updated_at": iso(n),
     }
-    await db.orders.insert_one(order)
+    try:
+        await db.orders.insert_one(order)
+    except PyMongoError:
+        await release_fleet_reservation(order_id, "order_creation_failed")
+        raise
     return order_out(order)
 
 
@@ -802,7 +978,13 @@ async def get_order_for(order_id: str, user: dict) -> dict:
     if role=="partner" and o.get("is_test") and o.get("testing",{}).get("allowed_partner_id")==user["user_id"] and o["status"]=="paid" and not o.get("partner_id") and (o.get("testing",{}).get("allow_vehicle_mismatch") or vehicle_ok((user.get("partner_profile") or {}).get("vehicle_type"),o["quote"]["vehicle"]["key"])):
         return hide_contact(o)
     if role == "partner" and user.get("partner_status") == "approved" and o["status"] == "paid" and not o.get("partner_id") and not o.get("is_test"):
-        return hide_contact(o)
+        reservation = await fleet_reservation(order_id)
+        if o.get("fleet_reserved") and (
+            not reservation or reservation.get("linked_partner_id") not in (None, user["user_id"])
+        ):
+            raise HTTPException(404, "Order not found")
+        if vehicle_ok((user.get("partner_profile") or {}).get("vehicle_type"), o["quote"]["vehicle"]["key"]):
+            return hide_contact(o)
     raise HTTPException(404, "Order not found")
 
 
@@ -847,7 +1029,7 @@ async def cancel_order(order_id: str, user=Depends(require_role("customer", "adm
     refund = r2(max(0,paid_amount - fee))
     refund_note = None
     if o["status"] != "pending_payment" and not o.get("is_test"):
-        refund_note = f"Refund of ₹{refund:,.2f} will be processed to the original payment method" + (
+        refund_note = f"Refund of ₹{refund:,.2f} is due to the original payment method. It has not been processed by the app; contact support@innovease-ai.in for processing or status" + (
             f" (₹{fee} cancellation fee as a partner was already assigned)" if fee else "")
     result = await db.orders.update_one({"order_id": order_id, "status": o["status"]}, {
         "$set": {"status": "cancelled", "refund_note": refund_note, "cancellation_fee": fee, "refund_amount": refund,
@@ -855,6 +1037,7 @@ async def cancel_order(order_id: str, user=Depends(require_role("customer", "adm
         "$push": {"timeline": {"status": "cancelled", "at": iso(now_utc())}}})
     if result.modified_count != 1:
         raise HTTPException(409, "Order changed; please refresh")
+    await release_fleet_reservation(order_id, "cancelled")
     return await db.orders.find_one({"order_id": order_id}, {"_id": 0})
 
 
@@ -875,10 +1058,15 @@ def settlement_snapshot(partner: dict) -> dict:
 
 
 async def assign(order_id: str, partner: dict, by: str):
-    candidate = await db.orders.find_one({"order_id":order_id}, {"is_test":1,"testing.allowed_partner_id":1,"testing.allow_vehicle_mismatch":1,"quote.vehicle.key":1})
+    candidate = await db.orders.find_one({"order_id":order_id}, {"is_test":1,"testing.allowed_partner_id":1,"testing.allow_vehicle_mismatch":1,"quote.vehicle.key":1,"fleet_reserved":1})
     test_job=bool(candidate and candidate.get("is_test"))
     if test_job and (by!="partner" or candidate.get("testing",{}).get("allowed_partner_id")!=partner["user_id"]):
         raise HTTPException(409,"This test job is only available to its invited delivery partner.")
+    reservation = await fleet_reservation(order_id)
+    if candidate and candidate.get("fleet_reserved") and not reservation:
+        raise HTTPException(409, "The fleet reservation expired. Ask the customer to choose another pickup time.")
+    if reservation and reservation.get("linked_partner_id") not in (None, partner["user_id"]):
+        raise HTTPException(409, "This fleet vehicle is reserved for another delivery partner.")
     scope={"is_test":True,"testing.allowed_partner_id":partner["user_id"]} if test_job else {"is_test":{"$ne":True}}
     if test_job and not vehicle_ok((partner.get("partner_profile") or {}).get("vehicle_type"),candidate.get("quote",{}).get("vehicle",{}).get("key")):
         if not candidate.get("testing",{}).get("allow_vehicle_mismatch"):
@@ -895,6 +1083,12 @@ async def assign(order_id: str, partner: dict, by: str):
          "$push": {"timeline": {"status": "assigned", "at": n}}})
     if res.modified_count == 0:
         raise HTTPException(409, "Order is no longer open")
+    if reservation:
+        await db.fleet_reservations.update_one(
+            {"order_id": order_id, "status": {"$in": ["held", "confirmed"]}},
+            {"$set": {"status": "confirmed", "assigned_partner_id": partner["user_id"],
+                      "updated_at": n}, "$unset": {"expires_at": ""}},
+        )
     return await db.orders.find_one({"order_id": order_id}, {"_id": 0})
 
 
@@ -940,6 +1134,8 @@ async def update_status(order_id: str, body: StatusBody, user=Depends(require_ro
     result = await db.orders.update_one({"order_id": order_id, "partner_id": user["user_id"], "status": o["status"]}, {"$set": upd, "$push": {"timeline": {"status": body.status, "at": n}}})
     if result.modified_count != 1:
         raise HTTPException(409, "Order changed; please refresh")
+    if body.status == "delivered":
+        await release_fleet_reservation(order_id, "delivered")
     return partner_view(await db.orders.find_one({"order_id": order_id}, {"_id": 0}))
 
 
@@ -1008,6 +1204,16 @@ async def open_jobs(scope:Literal["live","test"]="live", user=Depends(require_ro
         query.update({"is_test":True,"testing.allowed_partner_id":user["user_id"],"$or":[{"quote.vehicle.key":capacity},{"testing.allow_vehicle_mismatch":True}]})
     else:query["is_test"]={"$ne":True}
     jobs=await db.orders.find(query,{"_id":0}).sort("created_at",-1).to_list(100)
+    if scope == "live":
+        visible = []
+        for job in jobs:
+            reservation = await fleet_reservation(job["order_id"])
+            if job.get("fleet_reserved") and (
+                not reservation or reservation.get("linked_partner_id") not in (None, user["user_id"])
+            ):
+                continue
+            visible.append(job)
+        jobs = visible
     return [hide_contact(job) for job in jobs]
 
 
@@ -1071,6 +1277,10 @@ class FleetVehicleBody(BaseModel):
         return value.strip() if isinstance(value, str) else value
 
 
+class FleetVehicleStatusBody(BaseModel):
+    status: Literal["available", "maintenance", "inactive"]
+
+
 class MaintenanceBody(BaseModel):
     service_type: str = Field(min_length=2, max_length=80)
     service_date: date
@@ -1083,6 +1293,12 @@ class MaintenanceBody(BaseModel):
     @classmethod
     def normalize_maintenance_text(cls, value):
         return value.strip() if isinstance(value, str) else value
+
+    @model_validator(mode="after")
+    def next_service_after_current_odometer(self):
+        if self.next_service_due_km is not None and self.next_service_due_km < self.odometer_km:
+            raise ValueError("Next service mileage cannot be lower than the current odometer")
+        return self
 
 
 @api.get("/admin/fleet")
@@ -1130,6 +1346,7 @@ async def admin_add_vehicle(body: FleetVehicleBody, user=Depends(require_role("a
         "vehicle_id": f"vehicle_{uuid.uuid4().hex[:12]}",
         **body.model_dump(exclude={"partner_id"}),
         "partner_id": partner_id,
+        "status": "available",
         "maintenance_logs": [],
         "created_at": iso(now_utc()),
         "updated_at": iso(now_utc()),
@@ -1140,6 +1357,31 @@ async def admin_add_vehicle(body: FleetVehicleBody, user=Depends(require_role("a
         raise HTTPException(409, "A vehicle with this registration number already exists")
     vehicle.pop("_id", None)
     return vehicle
+
+
+@api.patch("/admin/vehicles/{vehicle_id}")
+async def admin_update_vehicle_status(vehicle_id: str, body: FleetVehicleStatusBody,
+                                      user=Depends(require_role("admin"))):
+    vehicle = await db.fleet_vehicles.find_one({"vehicle_id": vehicle_id}, {"_id": 0, "status": 1})
+    if not vehicle:
+        raise HTTPException(404, "Vehicle not found")
+    if body.status != "available":
+        active = await db.fleet_reservations.find_one({
+            "vehicle_id": vehicle_id,
+            "$or": [
+                {"status": "confirmed"},
+                {"status": "held", "expires_at": {"$gt": iso(now_utc())}},
+            ],
+        }, {"_id": 0, "order_id": 1})
+        if active:
+            raise HTTPException(409, "This vehicle has an active booking reservation and cannot be taken out of service.")
+    result = await db.fleet_vehicles.update_one(
+        {"vehicle_id": vehicle_id},
+        {"$set": {"status": body.status, "updated_at": iso(now_utc())}},
+    )
+    if result.modified_count != 1 and vehicle.get("status", "available") != body.status:
+        raise HTTPException(409, "Vehicle status changed; refresh the fleet and try again.")
+    return {"vehicle_id": vehicle_id, "status": body.status}
 
 
 @api.post("/admin/vehicles/{vehicle_id}/maintenance", status_code=201)
@@ -1271,9 +1513,35 @@ def rzp_client() -> razorpay.Client:
     return razorpay.Client(auth=(key_id, secret))
 
 
-def public_base(request: Request) -> str:
-    host = request.headers.get("x-forwarded-host") or request.headers.get("host")
-    return f"https://{host}"
+def public_base() -> str:
+    configured = os.environ.get("PUBLIC_API_BASE_URL")
+    if configured is None or not configured.strip():
+        if APP_ENV == "production":
+            configured = DEFAULT_PRODUCTION_PUBLIC_API_BASE_URL
+        else:
+            logger.error("PUBLIC_API_BASE_URL is not configured")
+            raise HTTPException(503, "Online checkout is temporarily unavailable. Please try again later.")
+    configured = configured.strip()
+    try:
+        parsed = urlsplit(configured)
+        parsed.port
+    except ValueError:
+        parsed = None
+    if (
+        parsed is None
+        or parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+        or any(character.isspace() for character in configured)
+        or (APP_ENV == "production" and parsed.scheme != "https")
+    ):
+        logger.error("Invalid PUBLIC_API_BASE_URL configuration")
+        raise HTTPException(503, "Online checkout is temporarily unavailable. Please try again later.")
+    return f"{parsed.scheme}://{parsed.netloc}"
 
 
 class PayBody(BaseModel):
@@ -1282,7 +1550,7 @@ class PayBody(BaseModel):
 
 
 @api.post("/payments/create")
-async def create_payment(body: PayBody, request: Request, user=Depends(require_role("customer"))):
+async def create_payment(body: PayBody, user=Depends(require_role("customer"))):
     await limit_places(user)
     o = await db.orders.find_one({"order_id": body.order_id, "customer_id": user["user_id"]}, {"_id": 0})
     if not o:
@@ -1290,7 +1558,12 @@ async def create_payment(body: PayBody, request: Request, user=Depends(require_r
     if o.get("is_test"):
         raise HTTPException(409,"This is a test order. Real payments and partner payouts are disabled for it.")
     if o.get("payment_plan"):
-        return await create_instalment(sys.modules[__name__],o,user,request,body.stage)
+        reservation = await fleet_reservation(o["order_id"])
+        if o.get("fleet_reserved") and not reservation:
+            raise HTTPException(409, "The fleet reservation expired. Cancel and create a new booking before paying.")
+        if reservation and reservation.get("status") == "held" and not await extend_fleet_reservation(o["order_id"], 30):
+            raise HTTPException(409, "The fleet reservation expired. Cancel and create a new booking before paying.")
+        return await create_instalment(sys.modules[__name__],o,user,body.stage)
     if o["status"] != "pending_payment":
         raise HTTPException(400, "Order is already paid or closed")
     rz = rzp_client()
@@ -1306,7 +1579,7 @@ async def create_payment(body: PayBody, request: Request, user=Depends(require_r
     return {"key_id": os.environ["RAZORPAY_KEY_ID"], "razorpay_order_id": rorder["id"], "amount": amount,
             "currency": "INR", "order_id": o["order_id"], "name": user.get("name"), "email": user["email"],
             "contact": f"+91{user['phone'][-10:]}" if user.get("phone") else "",
-            "checkout_url": f"{public_base(request)}/api/payments/page/{rorder['id']}"}
+            "checkout_url": f"{public_base()}/api/payments/page/{rorder['id']}"}
 
 
 async def mark_paid(rzp_order_id: str, payment_id: str, signature: str, customer_id: Optional[str] = None) -> dict:
@@ -1361,7 +1634,7 @@ async def verify_payment(body: VerifyBody, user=Depends(require_role("customer")
 
 
 @api.get("/payments/page/{rzp_order_id}", response_class=HTMLResponse)
-async def checkout_page(rzp_order_id: str, request: Request):
+async def checkout_page(rzp_order_id: str):
     session=await db.payment_sessions.find_one({"razorpay_order_id":rzp_order_id},{"_id":0})
     o=await db.orders.find_one({"order_id":session["order_id"]} if session else {"razorpay_order_id":rzp_order_id},{"_id":0})
     if o and session:
@@ -1369,14 +1642,14 @@ async def checkout_page(rzp_order_id: str, request: Request):
     if not o:
         raise HTTPException(404, "The payment could not be found. Refresh the order or contact support.")
     key_id = os.environ.get("RAZORPAY_KEY_ID", "")
-    cb = f"{public_base(request)}/api/payments/callback"
+    cb = f"{public_base()}/api/payments/callback"
     return f"""<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>body{{font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#FAFAFA;color:#1A1A1A}}</style></head>
 <body><p>Opening secure Razorpay checkout...</p>
 <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
 <script>
-var rzp = new Razorpay({{key:"{key_id}",amount:{o['amount_paise']},currency:"INR",name:"LuggEase",
-description:"Order {o['order_id']}",order_id:"{rzp_order_id}",callback_url:"{cb}",redirect:true,
+var rzp = new Razorpay({{key:{json.dumps(key_id)},amount:{o['amount_paise']},currency:"INR",name:"LuggEase",
+description:{json.dumps(f"Order {o['order_id']}")},order_id:{json.dumps(rzp_order_id)},callback_url:{json.dumps(cb)},redirect:true,
 prefill:{json.dumps({"name": o.get("customer_name") or "", "email": o["customer_email"], "contact": f"+91{o['customer_phone'][-10:]}" if o.get("customer_phone") else ""})},theme:{{color:"#CC5500"}},
 modal:{{ondismiss:function(){{window.ReactNativeWebView&&window.ReactNativeWebView.postMessage("dismissed")}}}}}});
 rzp.open();

@@ -152,7 +152,7 @@ export default function BookLocations() {
       </View>
 
       <Modal visible={!!picker} animationType="slide" transparent onRequestClose={() => setPicker(null)}>
-        <Pressable style={s.backdrop} onPress={() => setPicker(null)} />
+        <Pressable testID="state-picker-backdrop" style={s.backdrop} onPress={() => setPicker(null)} />
         <View style={[s.sheet, { paddingBottom: insets.bottom + space.md }]}>
           <View style={s.handle} />
           <Text style={s.sheetTitle}>Select state</Text>

@@ -30,3 +30,9 @@ test('a stalled request is not duplicated and fresh usable fixes suppress transi
  expect(request).toHaveBeenCalledTimes(1);jest.advanceTimersByTime(20000);expect(request).toHaveBeenCalledTimes(1);fail({code:3});expect(error).not.toHaveBeenCalled();
  jest.advanceTimersByTime(21000);fail({code:3});expect(error).toHaveBeenCalled();stop();
 });
+test('a synchronous location request failure is reported and the watcher remains stoppable',()=>{
+ const error=jest.fn(),cancel=jest.fn();
+ const stop=startLocationWatch({subscribe:()=>cancel,request:()=>{throw new Error('device unavailable');}},jest.fn(),error);
+ expect(error).toHaveBeenCalledWith(expect.stringContaining('Unable to share your location'),false);
+ stop();expect(cancel).toHaveBeenCalledTimes(1);
+});

@@ -39,6 +39,7 @@ type FleetVehicle = {
   year: number;
   odometer_km: number;
   partner_id?: string | null;
+  status?: 'available' | 'maintenance' | 'inactive';
   maintenance_logs: Maintenance[];
 };
 type Settlement = {
@@ -76,8 +77,9 @@ const initialVehicle: VehicleForm = {
   registration_number: '', vehicle_type: 'mini_truck', make: '', model: '', year: String(new Date().getFullYear()),
   odometer_km: '0', partner_id: '',
 };
+const indiaDate = () => new Date(Date.now() + 330 * 60 * 1000).toISOString().slice(0, 10);
 const initialMaintenance: MaintenanceForm = {
-  service_type: '', service_date: new Date().toISOString().slice(0, 10), odometer_km: '', cost_rupees: '',
+  service_type: '', service_date: indiaDate(), odometer_km: '', cost_rupees: '',
   next_service_due_km: '', notes: '',
 };
 const vehicleLabel = (key: string) => vehicleTypes.find(([value]) => value === key)?.[1] ?? key;
@@ -143,6 +145,19 @@ export default function AdminFleet() {
       setMaintenanceVehicle(null);
       setMaintenanceForm(initialMaintenance);
       toast('Maintenance record added', 'success');
+      await queryClient.invalidateQueries({ queryKey: ['admin-fleet'] });
+    } catch (error) {
+      toast(getErrorMessage(error), 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const setVehicleStatus = async (vehicle: FleetVehicle, status: NonNullable<FleetVehicle['status']>) => {
+    setBusy(`${vehicle.vehicle_id}-status`);
+    try {
+      await api(`/admin/vehicles/${encodeURIComponent(vehicle.vehicle_id)}`, { method: 'PATCH', body: { status } });
+      toast('Vehicle availability updated', 'success');
       await queryClient.invalidateQueries({ queryKey: ['admin-fleet'] });
     } catch (error) {
       toast(getErrorMessage(error), 'error');
@@ -223,6 +238,22 @@ export default function AdminFleet() {
             <Text style={{ color: colors.onSurfaceTertiary, marginTop: 3 }}>{vehicle.year} {vehicle.make} {vehicle.model} · {vehicleLabel(vehicle.vehicle_type)}</Text>
             <Row label="Assigned delivery partner" value={partner?.name ?? 'Unassigned'} />
             {partner?.city ? <Row label="Partner city" value={partner.city} /> : null}
+            <Text style={{ color: colors.muted, fontSize: 13 }}>Booking availability</Text>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: space.sm }}>
+              {([
+                ['available', 'Available'],
+                ['maintenance', 'In maintenance'],
+                ['inactive', 'Inactive'],
+              ] as const).map(([status, label]) => (
+                <Pressable key={status} testID={`fleet-status-${vehicle.vehicle_id}-${status}`}
+                  accessibilityRole="button" accessibilityState={{ selected: (vehicle.status ?? 'available') === status }}
+                  disabled={busy === `${vehicle.vehicle_id}-status` || (vehicle.status ?? 'available') === status}
+                  onPress={() => { void setVehicleStatus(vehicle, status); }}
+                  style={{ borderWidth: 1, borderColor: (vehicle.status ?? 'available') === status ? colors.brandPrimary : colors.border, borderRadius: 12, padding: 10, backgroundColor: (vehicle.status ?? 'available') === status ? colors.brandTertiary : colors.surfaceSecondary, opacity: busy === `${vehicle.vehicle_id}-status` ? 0.6 : 1 }}>
+                  <Text style={{ color: (vehicle.status ?? 'available') === status ? colors.brandPrimary : colors.onSurface }}>{label}</Text>
+                </Pressable>
+              ))}
+            </View>
             <Row label="Current odometer" value={`${vehicle.odometer_km.toLocaleString('en-IN')} km`} />
             <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: space.sm }}>
               <Text style={{ color: colors.onSurface, fontWeight: '700' }}>Maintenance history · {vehicle.maintenance_logs.length}</Text>
@@ -231,7 +262,7 @@ export default function AdminFleet() {
                 setMaintenanceForm({ ...initialMaintenance, odometer_km: String(vehicle.odometer_km) });
               }} />
             </View>
-            {vehicle.maintenance_logs.slice().reverse().map((entry) => <View key={entry.maintenance_id} style={{ borderTopWidth: 1, borderTopColor: colors.divider, marginTop: space.sm, paddingTop: space.sm }}>
+            {vehicle.maintenance_logs.slice().sort((a, b) => b.service_date.localeCompare(a.service_date)).map((entry) => <View key={entry.maintenance_id} style={{ borderTopWidth: 1, borderTopColor: colors.divider, marginTop: space.sm, paddingTop: space.sm }}>
               <Text style={{ color: colors.onSurface, fontWeight: '600' }}>{entry.service_type} · {entry.service_date}</Text>
               <Text style={{ color: colors.muted, fontSize: 13 }}>{entry.odometer_km.toLocaleString('en-IN')} km · {currency(entry.cost_paise / 100)}{entry.next_service_due_km ? ` · Next service at ${entry.next_service_due_km.toLocaleString('en-IN')} km` : ''}</Text>
               {entry.notes ? <Text style={{ color: colors.muted, fontSize: 13 }}>{entry.notes}</Text> : null}

@@ -32,3 +32,10 @@ test('HTTP failures keep workflow guidance but hide internal and provider detail
  expect(apiError(502,{},'/payments/verify',true).message).toBe(PAYMENT_REVIEW);
 });
 test.each([[1,'Allow location permission'],[2,'Turn on location services'],[3,'open area']])('location error %s is actionable',(code,text)=>expect(locationErrorMessage({code,message:'raw native error'})).toContain(text));
+test('location errors without a recognized native code use safe guidance',()=>{
+ expect(locationErrorMessage(new Error('private device diagnostic'))).toBe('Unable to share your location. Check location permissions and try again.');
+});
+test('missing known API fields receive field-specific validation guidance',()=>{
+ expect(apiError(422,{detail:[{loc:['body','pickup_address'],type:'missing'}]},'/orders',true).message)
+  .toBe('Enter the pickup address to continue.');
+});
