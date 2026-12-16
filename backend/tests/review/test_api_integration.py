@@ -124,6 +124,45 @@ async def test_admin_bootstrap_never_promotes_existing_account(app,monkeypatch):
     assert user['role']=='customer' and user['password_hash']=='original'
 
 @pytest.mark.asyncio
+async def test_admin_fleet_inventory_maintenance_and_partner_payment_privacy(app):
+    client,db=app
+    admin=await enroll(client,'fleet-admin',None)
+    await db.users.update_one({'user_id':admin['user_id']},{'$set':{'role':'admin'}})
+    driver=await enroll(client,'fleet-driver','partner')
+    profile={'full_name':'Fleet Driver','phone':'9000000001','city':'Coimbatore','vehicle_type':'mini_truck',
+        'vehicle_number':'TN01AA1234','bank_account_holder':'Fleet Driver','bank_account_number':'123456789012',
+        'bank_ifsc':'SBIN0001234','bank_name':'Test Bank','upi_id':None}
+    await db.users.update_one({'user_id':driver['user_id']},{'$set':{'partner_status':'approved','partner_profile':profile}})
+
+    vehicle_body={'registration_number':'tn 01 aa 1234','vehicle_type':'mini_truck','make':'Tata',
+        'model':'Ace','year':2024,'odometer_km':12000,'partner_id':driver['user_id']}
+    created=await client.post('/api/admin/vehicles',headers=headers('fleet-admin'),json=vehicle_body)
+    assert created.status_code==201,created.text
+    vehicle=created.json()
+    assert vehicle['registration_number']=='TN01AA1234' and vehicle['partner_id']==driver['user_id']
+    assert (await client.post('/api/admin/vehicles',headers=headers('fleet-admin'),json=vehicle_body)).status_code==409
+    maintenance={'service_type':'Oil and filter change','service_date':'2026-12-01','odometer_km':12500,
+        'cost_paise':450000,'next_service_due_km':17500,'notes':'Synthetic fleet test'}
+    recorded=await client.post(f"/api/admin/vehicles/{vehicle['vehicle_id']}/maintenance",headers=headers('fleet-admin'),json=maintenance)
+    assert recorded.status_code==201,recorded.text
+    assert recorded.json()['cost_paise']==450000 and recorded.json()['service_date']=='2026-12-01'
+    assert (await client.post(f"/api/admin/vehicles/{vehicle['vehicle_id']}/maintenance",headers=headers('fleet-admin'),
+        json={**maintenance,'odometer_km':11000})).status_code==400
+    await db.orders.insert_one({'order_id':'fleet-settlement-test','status':'delivered','partner_id':driver['user_id'],
+        'partner_name':'Fleet Driver','delivered_at':'2026-12-02T10:00:00Z','quote':{'partner_payout':4500},
+        'settlement':{'status':'pending'}})
+    listing=await client.get('/api/admin/fleet',headers=headers('fleet-admin'))
+    assert listing.status_code==200
+    data=listing.json()
+    assert any(row['vehicle_id']==vehicle['vehicle_id'] and len(row['maintenance_logs'])==1 for row in data['vehicles'])
+    partner=next(row for row in data['partners'] if row['user_id']==driver['user_id'])
+    assert partner['bank_account_number_masked']=='XXXX9012' and 'bank_account_number' not in partner
+    assert any(row['order_id']=='fleet-settlement-test' for row in data['settlements'])
+    assert (await client.get('/api/admin/fleet',headers=headers('fleet-driver'))).status_code==403
+    assert (await client.post('/api/admin/vehicles',headers=headers('fleet-driver'),json=vehicle_body)).status_code==403
+
+
+@pytest.mark.asyncio
 async def test_cancel_detects_concurrent_status_change(app,monkeypatch):
     client,db=app
     await enroll(client,'alice')

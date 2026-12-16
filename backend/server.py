@@ -11,7 +11,7 @@ import math
 import os
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, List, Literal, Optional
 
@@ -90,6 +90,10 @@ INDEXES: dict[str, list[IndexModel]] = {
         IndexModel([("partner_id", ASCENDING), ("created_at", DESCENDING)], name="partner_created"),
         IndexModel([("status", ASCENDING), ("created_at", DESCENDING)], name="status_created"),
         IndexModel([("razorpay_order_id", ASCENDING)], name="rzp_order"),
+    ],
+    "fleet_vehicles": [
+        IndexModel([("vehicle_id", ASCENDING)], name="vehicle_id", unique=True),
+        IndexModel([("registration_number", ASCENDING)], name="registration_number", unique=True),
     ],
     "counters": [IndexModel([("key", ASCENDING)], name="key", unique=True)],
 }
@@ -1045,6 +1049,121 @@ async def partner_decision(user_id: str, body: DecisionBody, user=Depends(requir
     if res.matched_count == 0:
         raise HTTPException(404, "Partner not found")
     return {"ok": True}
+
+
+class FleetVehicleBody(BaseModel):
+    registration_number: str = Field(min_length=4, max_length=15)
+    vehicle_type: Literal["two_wheeler", "three_wheeler", "mini_truck", "pickup_8ft", "truck_14ft"]
+    make: str = Field(min_length=2, max_length=60)
+    model: str = Field(min_length=1, max_length=60)
+    year: int = Field(ge=1980, le=2100)
+    odometer_km: int = Field(ge=0, le=10_000_000)
+    partner_id: Optional[str] = None
+
+    @field_validator("registration_number", mode="before")
+    @classmethod
+    def normalize_registration(cls, value):
+        return re.sub(r"\s+", "", value).upper() if isinstance(value, str) else value
+
+    @field_validator("make", "model", mode="before")
+    @classmethod
+    def normalize_vehicle_text(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+
+class MaintenanceBody(BaseModel):
+    service_type: str = Field(min_length=2, max_length=80)
+    service_date: date
+    odometer_km: int = Field(ge=0, le=10_000_000)
+    cost_paise: int = Field(ge=0, le=1_000_000_000)
+    next_service_due_km: Optional[int] = Field(default=None, ge=0, le=10_000_000)
+    notes: Optional[str] = Field(default=None, max_length=500)
+
+    @field_validator("service_type", "notes", mode="before")
+    @classmethod
+    def normalize_maintenance_text(cls, value):
+        return value.strip() if isinstance(value, str) else value
+
+
+@api.get("/admin/fleet")
+async def admin_fleet(user=Depends(require_role("admin"))):
+    vehicles = await db.fleet_vehicles.find({}, {"_id": 0}).sort("created_at", -1).to_list(500)
+    orders = await db.orders.find(
+        {"status": "delivered", "is_test": {"$ne": True}, "settlement.status": {"$ne": "settled"}},
+        {"_id": 0, "order_id": 1, "partner_id": 1, "partner_name": 1, "quote.partner_payout": 1,
+         "delivered_at": 1, "updated_at": 1},
+    ).sort("delivered_at", -1).limit(500).to_list(500)
+    related_partner_ids = {
+        row["partner_id"] for row in [*orders, *vehicles] if row.get("partner_id")
+    }
+    partners = await db.users.find(
+        {"role": "partner", "$or": [
+            {"partner_status": "approved"},
+            {"user_id": {"$in": list(related_partner_ids)}},
+        ]},
+        {"_id": 0, "user_id": 1, "name": 1, "partner_status": 1, "partner_profile": 1},
+    ).limit(500).to_list(500)
+    partner_rows = []
+    for partner in partners:
+        profile = partner.get("partner_profile") or {}
+        partner_rows.append({
+            "user_id": partner["user_id"], "name": profile.get("full_name") or partner.get("name") or "",
+            "partner_status": partner.get("partner_status"),
+            "vehicle_type": profile.get("vehicle_type"), "vehicle_number": profile.get("vehicle_number"),
+            "city": profile.get("city"), "bank_account_holder": profile.get("bank_account_holder"),
+            "bank_account_number_masked": mask(profile.get("bank_account_number")),
+            "bank_ifsc": profile.get("bank_ifsc"), "bank_name": profile.get("bank_name"),
+            "upi_id": profile.get("upi_id"),
+        })
+    return {"vehicles": vehicles, "partners": partner_rows, "settlements": orders}
+
+
+@api.post("/admin/vehicles", status_code=201)
+async def admin_add_vehicle(body: FleetVehicleBody, user=Depends(require_role("admin"))):
+    partner_id = body.partner_id
+    if partner_id:
+        partner = await db.users.find_one(
+            {"user_id": partner_id, "role": "partner", "partner_status": "approved"}, {"_id": 1})
+        if not partner:
+            raise HTTPException(400, "Select an approved delivery partner")
+    vehicle = {
+        "vehicle_id": f"vehicle_{uuid.uuid4().hex[:12]}",
+        **body.model_dump(exclude={"partner_id"}),
+        "partner_id": partner_id,
+        "maintenance_logs": [],
+        "created_at": iso(now_utc()),
+        "updated_at": iso(now_utc()),
+    }
+    try:
+        await db.fleet_vehicles.insert_one(vehicle)
+    except DuplicateKeyError:
+        raise HTTPException(409, "A vehicle with this registration number already exists")
+    vehicle.pop("_id", None)
+    return vehicle
+
+
+@api.post("/admin/vehicles/{vehicle_id}/maintenance", status_code=201)
+async def admin_add_maintenance(vehicle_id: str, body: MaintenanceBody, user=Depends(require_role("admin"))):
+    vehicle = await db.fleet_vehicles.find_one({"vehicle_id": vehicle_id}, {"_id": 0, "odometer_km": 1})
+    if not vehicle:
+        raise HTTPException(404, "Vehicle not found")
+    if body.odometer_km < vehicle.get("odometer_km", 0):
+        raise HTTPException(400, "Service odometer cannot be lower than the vehicle's current reading")
+    record = {
+        "maintenance_id": f"maintenance_{uuid.uuid4().hex[:12]}",
+        **body.model_dump(),
+        "service_date": body.service_date.isoformat(),
+        "notes": body.notes or None,
+        "created_at": iso(now_utc()),
+    }
+    result = await db.fleet_vehicles.update_one(
+        {"vehicle_id": vehicle_id, "odometer_km": {"$lte": body.odometer_km}},
+        {"$set": {"odometer_km": body.odometer_km, "updated_at": iso(now_utc())},
+         "$push": {"maintenance_logs": record}},
+    )
+    if result.modified_count != 1:
+        raise HTTPException(409, "Vehicle odometer changed; refresh and try again")
+    return record
 
 
 class AssignBody(BaseModel):
