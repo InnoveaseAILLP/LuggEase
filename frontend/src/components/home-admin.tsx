@@ -61,6 +61,7 @@ export function AdminHome() {
         <View style={{flexDirection: "row", alignItems: "center", gap: space.md}}><BrandIcon/><Text style={s.h1}>Admin dashboard</Text></View>
         <AccountRole/>
         <Button title="Reports and account directory" testID="admin-reports-button" onPress={()=>router.push("/admin-reports")}/>
+        <Button title="Fleet, maintenance and settlements" testID="admin-fleet-button" variant="secondary" onPress={()=>router.push("/admin-fleet")}/>
         <View style={s.grid}>
           {tiles.map((t) => (
             <Card key={t.id} style={s.tile}>

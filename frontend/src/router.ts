@@ -5,6 +5,7 @@ const routes: Record<string, string> = {
   '/(tabs)': 'Main', '/login': 'Login', '/onboarding': 'Onboarding',
   '/partner-register': 'PartnerRegister', '/deployment': 'Deployment',
   '/admin-reports': 'AdminReports',
+  '/admin-fleet': 'AdminFleet',
   '/book': 'Book', '/book/items': 'Items', '/book/review': 'Review',
 };
 function resolve(path: string): {name: string; params?: {id: string}} {
