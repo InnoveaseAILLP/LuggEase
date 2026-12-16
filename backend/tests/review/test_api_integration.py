@@ -147,6 +147,8 @@ async def test_admin_fleet_inventory_maintenance_and_partner_payment_privacy(app
     assert recorded.status_code==201,recorded.text
     assert recorded.json()['cost_paise']==450000 and recorded.json()['service_date']=='2026-12-01'
     assert (await client.post(f"/api/admin/vehicles/{vehicle['vehicle_id']}/maintenance",headers=headers('fleet-admin'),
+        json={**maintenance,'next_service_due_km':12000})).status_code==422
+    assert (await client.post(f"/api/admin/vehicles/{vehicle['vehicle_id']}/maintenance",headers=headers('fleet-admin'),
         json={**maintenance,'odometer_km':11000})).status_code==400
     await db.orders.insert_one({'order_id':'fleet-settlement-test','status':'delivered','partner_id':driver['user_id'],
         'partner_name':'Fleet Driver','delivered_at':'2026-12-02T10:00:00Z','quote':{'partner_payout':4500},
@@ -160,6 +162,31 @@ async def test_admin_fleet_inventory_maintenance_and_partner_payment_privacy(app
     assert any(row['order_id']=='fleet-settlement-test' for row in data['settlements'])
     assert (await client.get('/api/admin/fleet',headers=headers('fleet-driver'))).status_code==403
     assert (await client.post('/api/admin/vehicles',headers=headers('fleet-driver'),json=vehicle_body)).status_code==403
+
+
+def test_public_payment_base_uses_trusted_https_configuration(monkeypatch):
+    monkeypatch.setattr(server,'APP_ENV','production')
+    monkeypatch.setenv('PUBLIC_API_BASE_URL','https://luggease-4oe2nqwp.uc.gateway.dev')
+    assert server.public_base()=='https://luggease-4oe2nqwp.uc.gateway.dev'
+    monkeypatch.setenv('PUBLIC_API_BASE_URL','http://attacker.example')
+    with pytest.raises(HTTPException) as error:
+        server.public_base()
+    assert error.value.status_code==503
+    monkeypatch.delenv('PUBLIC_API_BASE_URL')
+    assert server.public_base()==server.DEFAULT_PRODUCTION_PUBLIC_API_BASE_URL
+
+
+@pytest.mark.asyncio
+async def test_cancelled_paid_order_marks_refund_unprocessed(app):
+    client,db=app
+    await enroll(client,'refund-customer')
+    order=(await client.post('/api/orders',headers=headers('refund-customer'),json=quote_body())).json()
+    await db.orders.update_one({'order_id':order['order_id']},{'$set':{'status':'paid'},'$unset':{'payment_plan':''}})
+    response=await client.post(f"/api/orders/{order['order_id']}/cancel",headers=headers('refund-customer'))
+    assert response.status_code==200
+    assert 'refund_note' in response.json()
+    assert 'has not been processed by the app' in response.json()['refund_note']
+    assert 'support@innovease-ai.in' in response.json()['refund_note']
 
 
 @pytest.mark.asyncio

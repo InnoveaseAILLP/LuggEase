@@ -1,5 +1,6 @@
 import React from 'react';
 import {fireEvent,render,waitFor} from '@testing-library/react-native';
+import {Modal} from 'react-native';
 import {PayButton} from '../src/components/pay-button';
 import {api} from '../src/api';
 jest.mock('../src/api',()=>({api:jest.fn()}));
@@ -50,4 +51,29 @@ test('checkout creation errors permit a retry',async()=>{
  fireEvent.press(view.getByTestId('pay-now-button'));
  await waitFor(()=>expect(mockPaymentToast).toHaveBeenCalledWith('Online payments are temporarily unavailable. Please try again later or contact support.','error'));
  expect(view.queryByTestId('checkout-webview')).toBeNull();expect(view.getByTestId('pay-now-button').props.accessibilityState.busy).toBe(false);
+});
+test('checkout dismissal and provider failure explain recovery without reporting success',async()=>{
+ const done=jest.fn();(api as jest.Mock).mockResolvedValue(checkout);
+ const view=render(<PayButton orderId="QA-1" amountLabel="₹23.50" onDone={done}/>);
+ fireEvent.press(view.getByTestId('pay-now-button'));
+ await waitFor(()=>expect(view.getByTestId('checkout-webview')).toBeTruthy());
+ fireEvent(view.UNSAFE_getByType(Modal),'requestClose');
+ await waitFor(()=>expect(view.queryByTestId('checkout-webview')).toBeNull());
+ fireEvent.press(view.getByTestId('pay-now-button'));
+ await waitFor(()=>expect(view.getByTestId('checkout-webview')).toBeTruthy());
+ fireEvent.press(view.getByTestId('payment-close-button'));
+ await waitFor(()=>expect(view.queryByTestId('checkout-webview')).toBeNull());
+ fireEvent.press(view.getByTestId('pay-now-button'));
+ await waitFor(()=>expect(view.getByTestId('checkout-webview')).toBeTruthy());
+ fireEvent(view.getByTestId('checkout-webview'),'message',{nativeEvent:{data:JSON.stringify({type:'dismissed'})}});
+ await waitFor(()=>expect(mockPaymentToast).toHaveBeenCalledWith('Payment closed. Refresh status if money was deducted.','info'));
+ fireEvent.press(view.getByTestId('pay-now-button'));
+ await waitFor(()=>expect(view.getByTestId('checkout-webview')).toBeTruthy());
+ fireEvent(view.getByTestId('checkout-webview'),'message',{nativeEvent:{data:JSON.stringify({type:'failed'})}});
+ await waitFor(()=>expect(mockPaymentToast).toHaveBeenCalledWith(expect.stringContaining('Payment was not completed'),'error'));
+ fireEvent.press(view.getByTestId('pay-now-button'));
+ await waitFor(()=>expect(view.getByTestId('checkout-webview')).toBeTruthy());
+ fireEvent(view.getByTestId('checkout-webview'),'message',{nativeEvent:{data:'not-json'}});
+ await waitFor(()=>expect(done).toHaveBeenCalledTimes(5));
+ expect(mockPaymentToast).toHaveBeenCalledWith(expect.stringContaining('payment status could not be confirmed'),'error');
 });

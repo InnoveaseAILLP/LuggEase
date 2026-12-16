@@ -38,3 +38,22 @@ test('ignores a stale response after the text changes and allows manual input', 
   fireEvent.changeText(view.getByTestId('drop'), 'My flat 22');
   expect(change).toHaveBeenCalledWith('My flat 22');
 });
+
+test('autocomplete and place-detail failures remain actionable without blocking manual entry', async () => {
+  jest.useFakeTimers();
+  const change = jest.fn(), select = jest.fn();
+  (api as jest.Mock).mockRejectedValueOnce(new Error('offline'));
+  const view = render(<AddressInput value="" onChangeText={change} onSelect={select} testID="address"/>);
+  fireEvent(view.getByTestId('address'), 'focus');
+  view.rerender(<AddressInput value="Main Street" onChangeText={change} onSelect={select} testID="address"/>);
+  await act(async () => { jest.advanceTimersByTime(350); });
+  expect(view.getByRole('alert')).toBeTruthy();
+
+  (api as jest.Mock).mockResolvedValueOnce({suggestions:[{place_id:'place-1',title:'Main Street',subtitle:'Town'}]});
+  view.rerender(<AddressInput value="Main Street Road" onChangeText={change} onSelect={select} testID="address"/>);
+  await act(async () => { jest.advanceTimersByTime(350); });
+  (api as jest.Mock).mockRejectedValueOnce(new Error('details unavailable'));
+  fireEvent.press(view.getByTestId('address-suggestion-place-1'));
+  await waitFor(() => expect(view.getByRole('alert')).toBeTruthy());
+  expect(select).not.toHaveBeenCalled();
+});

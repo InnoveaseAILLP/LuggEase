@@ -1,5 +1,6 @@
 import React from 'react';
-import {fireEvent,render} from '@testing-library/react-native';
+import {act,fireEvent,render} from '@testing-library/react-native';
+import {Modal} from 'react-native';
 import {DeliveryTimeSelect} from '../src/components/delivery-time-select';
 import {DELIVERY_HOURS,DELIVERY_MINUTES} from '../src/components/delivery-time-options';
 jest.mock('../src/theme',()=>({useTheme:()=>({colors:{}})}));
@@ -22,4 +23,14 @@ test('minute boundary remains selectable without rounding to a fixed interval',(
  const change=jest.fn();const v=render(<DeliveryTimeSelect value="23:58" onChange={change}/>);
  fireEvent.press(v.getByTestId('delivery-revision-minute'));fireEvent.press(v.getByTestId('delivery-minute-option-59'));
  expect(change).toHaveBeenCalledWith('23:59');
+});
+test('time selection can be dismissed using platform back and the close backdrop',()=>{
+ const view=render(<DeliveryTimeSelect value="18:19" onChange={jest.fn()}/>);
+ fireEvent.press(view.getByTestId('delivery-revision-hour'));
+ fireEvent(view.UNSAFE_getByType(Modal),'requestClose');
+ expect(view.queryByTestId('delivery-time-options-list')).toBeNull();
+ fireEvent.press(view.getByTestId('delivery-revision-minute'));
+ const backdrop=view.UNSAFE_getByType(Modal).props.children.props.children[0];
+ act(()=>backdrop.props.onPress());
+ expect(view.UNSAFE_getByType(Modal).props.visible).toBe(false);
 });

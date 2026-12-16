@@ -37,6 +37,8 @@ spec:
               value: production
             - name: APP_VERSION
               value: 1.0.0
+            - name: PUBLIC_API_BASE_URL
+              value: https://luggease-4oe2nqwp.uc.gateway.dev
             - name: FIREBASE_PROJECT_ID
               value: luggease-innovease
             - name: ALLOW_LEGACY_AUTH

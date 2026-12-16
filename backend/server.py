@@ -14,6 +14,7 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Annotated, List, Literal, Optional
+from urllib.parse import urlsplit
 
 import bcrypt
 import httpx
@@ -23,7 +24,7 @@ from dotenv import load_dotenv
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, Response
 from motor.motor_asyncio import AsyncIOMotorClient
-from pydantic import BaseModel, EmailStr, Field, field_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 from pymongo import ASCENDING, DESCENDING, IndexModel
 from pymongo.errors import DuplicateKeyError
 from firebase_identity import verify_identity
@@ -61,6 +62,7 @@ SUPPLIER = {
 APP_ENV = os.environ["APP_ENV"]
 APP_VERSION = os.environ["APP_VERSION"]
 COMMISSION_RATE = 0.05
+DEFAULT_PRODUCTION_PUBLIC_API_BASE_URL = "https://luggease-4oe2nqwp.uc.gateway.dev"
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
@@ -847,7 +849,7 @@ async def cancel_order(order_id: str, user=Depends(require_role("customer", "adm
     refund = r2(max(0,paid_amount - fee))
     refund_note = None
     if o["status"] != "pending_payment" and not o.get("is_test"):
-        refund_note = f"Refund of ₹{refund:,.2f} will be processed to the original payment method" + (
+        refund_note = f"Refund of ₹{refund:,.2f} is due to the original payment method. It has not been processed by the app; contact support@innovease-ai.in for processing or status" + (
             f" (₹{fee} cancellation fee as a partner was already assigned)" if fee else "")
     result = await db.orders.update_one({"order_id": order_id, "status": o["status"]}, {
         "$set": {"status": "cancelled", "refund_note": refund_note, "cancellation_fee": fee, "refund_amount": refund,
@@ -1084,6 +1086,12 @@ class MaintenanceBody(BaseModel):
     def normalize_maintenance_text(cls, value):
         return value.strip() if isinstance(value, str) else value
 
+    @model_validator(mode="after")
+    def next_service_after_current_odometer(self):
+        if self.next_service_due_km is not None and self.next_service_due_km < self.odometer_km:
+            raise ValueError("Next service mileage cannot be lower than the current odometer")
+        return self
+
 
 @api.get("/admin/fleet")
 async def admin_fleet(user=Depends(require_role("admin"))):
@@ -1271,9 +1279,35 @@ def rzp_client() -> razorpay.Client:
     return razorpay.Client(auth=(key_id, secret))
 
 
-def public_base(request: Request) -> str:
-    host = request.headers.get("x-forwarded-host") or request.headers.get("host")
-    return f"https://{host}"
+def public_base() -> str:
+    configured = os.environ.get("PUBLIC_API_BASE_URL")
+    if configured is None or not configured.strip():
+        if APP_ENV == "production":
+            configured = DEFAULT_PRODUCTION_PUBLIC_API_BASE_URL
+        else:
+            logger.error("PUBLIC_API_BASE_URL is not configured")
+            raise HTTPException(503, "Online checkout is temporarily unavailable. Please try again later.")
+    configured = configured.strip()
+    try:
+        parsed = urlsplit(configured)
+        parsed.port
+    except ValueError:
+        parsed = None
+    if (
+        parsed is None
+        or parsed.scheme not in ("http", "https")
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+        or any(character.isspace() for character in configured)
+        or (APP_ENV == "production" and parsed.scheme != "https")
+    ):
+        logger.error("Invalid PUBLIC_API_BASE_URL configuration")
+        raise HTTPException(503, "Online checkout is temporarily unavailable. Please try again later.")
+    return f"{parsed.scheme}://{parsed.netloc}"
 
 
 class PayBody(BaseModel):
@@ -1282,7 +1316,7 @@ class PayBody(BaseModel):
 
 
 @api.post("/payments/create")
-async def create_payment(body: PayBody, request: Request, user=Depends(require_role("customer"))):
+async def create_payment(body: PayBody, user=Depends(require_role("customer"))):
     await limit_places(user)
     o = await db.orders.find_one({"order_id": body.order_id, "customer_id": user["user_id"]}, {"_id": 0})
     if not o:
@@ -1290,7 +1324,7 @@ async def create_payment(body: PayBody, request: Request, user=Depends(require_r
     if o.get("is_test"):
         raise HTTPException(409,"This is a test order. Real payments and partner payouts are disabled for it.")
     if o.get("payment_plan"):
-        return await create_instalment(sys.modules[__name__],o,user,request,body.stage)
+        return await create_instalment(sys.modules[__name__],o,user,body.stage)
     if o["status"] != "pending_payment":
         raise HTTPException(400, "Order is already paid or closed")
     rz = rzp_client()
@@ -1306,7 +1340,7 @@ async def create_payment(body: PayBody, request: Request, user=Depends(require_r
     return {"key_id": os.environ["RAZORPAY_KEY_ID"], "razorpay_order_id": rorder["id"], "amount": amount,
             "currency": "INR", "order_id": o["order_id"], "name": user.get("name"), "email": user["email"],
             "contact": f"+91{user['phone'][-10:]}" if user.get("phone") else "",
-            "checkout_url": f"{public_base(request)}/api/payments/page/{rorder['id']}"}
+            "checkout_url": f"{public_base()}/api/payments/page/{rorder['id']}"}
 
 
 async def mark_paid(rzp_order_id: str, payment_id: str, signature: str, customer_id: Optional[str] = None) -> dict:
@@ -1361,7 +1395,7 @@ async def verify_payment(body: VerifyBody, user=Depends(require_role("customer")
 
 
 @api.get("/payments/page/{rzp_order_id}", response_class=HTMLResponse)
-async def checkout_page(rzp_order_id: str, request: Request):
+async def checkout_page(rzp_order_id: str):
     session=await db.payment_sessions.find_one({"razorpay_order_id":rzp_order_id},{"_id":0})
     o=await db.orders.find_one({"order_id":session["order_id"]} if session else {"razorpay_order_id":rzp_order_id},{"_id":0})
     if o and session:
@@ -1369,7 +1403,7 @@ async def checkout_page(rzp_order_id: str, request: Request):
     if not o:
         raise HTTPException(404, "The payment could not be found. Refresh the order or contact support.")
     key_id = os.environ.get("RAZORPAY_KEY_ID", "")
-    cb = f"{public_base(request)}/api/payments/callback"
+    cb = f"{public_base()}/api/payments/callback"
     return f"""<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
 <style>body{{font-family:sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;background:#FAFAFA;color:#1A1A1A}}</style></head>
 <body><p>Opening secure Razorpay checkout...</p>

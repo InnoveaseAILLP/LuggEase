@@ -2,6 +2,7 @@ import React from 'react';
 import {fireEvent,render,waitFor} from '@testing-library/react-native';
 import {AgreementReview} from '../src/components/agreement-review';
 import {api} from '../src/api';
+import {downloadDocument} from '../src/invoice-download';
 jest.mock('../src/api',()=>({api:jest.fn()}));
 jest.mock('../src/invoice-download',()=>({downloadDocument:jest.fn()}));
 jest.mock('@tanstack/react-query',()=>({useQuery:()=>({data:undefined})}));
@@ -31,4 +32,14 @@ test('ownership review is required before booking and changes invalidate accepta
  await waitFor(()=>expect(ready).toHaveBeenCalledWith('LTA-TEST'));
  view.rerender(<AgreementReview payload={{pickup_address:'Changed'}} onReady={ready}/>);
  await waitFor(()=>expect(view.getByText('Generate transfer agreement')).toBeTruthy());
+});
+test('reviewing the agreement PDF exposes a completion result',async()=>{
+ (downloadDocument as jest.Mock).mockResolvedValueOnce('PDF downloaded.');
+ (api as jest.Mock).mockResolvedValueOnce({agreement_id:'LTA-PDF',status:'pending_review',document_sha256:'b'.repeat(64),ownership_declaration:'I own these goods.',expires_at:new Date(Date.now()+60000).toISOString(),quote:{grand_total:300}});
+ const view=render(<AgreementReview payload={{pickup_address:'PDF test'}} onReady={jest.fn()}/>);
+ fireEvent.press(view.getByText('Generate transfer agreement'));
+ await waitFor(()=>expect(view.getByText(/LTA-PDF/)).toBeTruthy());
+ fireEvent.press(view.getByText('Download and review agreement PDF'));
+ await waitFor(()=>expect(downloadDocument).toHaveBeenCalledWith('/agreements/LTA-PDF/document.pdf','LTA-PDF'));
+ expect(mockAgreementToast).toHaveBeenCalledWith('PDF downloaded.','success');
 });

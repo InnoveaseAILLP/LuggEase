@@ -29,7 +29,7 @@ def due_stage(order):
     raise HTTPException(409,'The order invoice is already fully paid.')
 
 
-async def create_instalment(ctx,order,user,request,expected_stage):
+async def create_instalment(ctx,order,user,expected_stage):
     stage,amount=due_stage(order)
     if expected_stage!=stage: raise HTTPException(409,'The payment stage changed. Refresh the order before paying.')
     provider=ctx.rzp_client()  # Remains disabled until merchant credentials are configured.
@@ -58,7 +58,7 @@ async def create_instalment(ctx,order,user,request,expected_stage):
     return {'key_id':ctx.os.environ['RAZORPAY_KEY_ID'],'razorpay_order_id':session['razorpay_order_id'],
         'amount':session['amount_paise'],'currency':'INR','order_id':order['order_id'],'stage':stage,
         'name':user.get('name'),'email':user['email'],'contact':f"+91{user['phone'][-10:]}" if user.get('phone') else '',
-        'checkout_url':f"{ctx.public_base(request)}/api/payments/page/{session['razorpay_order_id']}"}
+        'checkout_url':f"{ctx.public_base()}/api/payments/page/{session['razorpay_order_id']}"}
 
 
 async def confirm_instalment(ctx,session,payment_id,signature,customer_id):

@@ -41,3 +41,18 @@ test('transfer agreements download with an agreement filename rather than sales 
   expect(apiPdf).toHaveBeenCalledWith('/agreements/LTA-TEST/document.pdf');
   expect(media.copyToMediaStore).toHaveBeenCalledWith(expect.objectContaining({name:expect.stringMatching(/^LuggEase-Transfer-Agreement-LTA-TEST-/)}),'Download',expect.stringContaining('/cache/'));
 });
+
+test('unsupported Android viewers return recovery guidance', async () => {
+  Object.defineProperty(Platform,'OS',{value:'android',configurable:true});
+  Object.defineProperty(Platform,'Version',{value:28,configurable:true});
+  (open.file as jest.Mock).mockRejectedValueOnce(new Error('no viewer'));
+  await expect(downloadInvoice('order1','LE/001')).rejects.toThrow('No PDF viewer is available');
+});
+
+test('old cached invoices are cleaned up best-effort after opening a PDF', async () => {
+  Object.defineProperty(Platform,'OS',{value:'ios',configurable:true});
+  (fs.ls as jest.Mock).mockResolvedValueOnce(['LuggEase-Sales-Invoice-old.pdf','unrelated.pdf']);
+  (fs.unlink as jest.Mock).mockRejectedValueOnce(new Error('file already removed'));
+  await expect(downloadInvoice('order1','LE/001')).resolves.toContain('Save to Files');
+  expect(fs.unlink).toHaveBeenCalledWith('/cache/LuggEase-Sales-Invoice-old.pdf');
+});

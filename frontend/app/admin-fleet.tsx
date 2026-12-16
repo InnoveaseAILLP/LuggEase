@@ -76,8 +76,9 @@ const initialVehicle: VehicleForm = {
   registration_number: '', vehicle_type: 'mini_truck', make: '', model: '', year: String(new Date().getFullYear()),
   odometer_km: '0', partner_id: '',
 };
+const indiaDate = () => new Date(Date.now() + 330 * 60 * 1000).toISOString().slice(0, 10);
 const initialMaintenance: MaintenanceForm = {
-  service_type: '', service_date: new Date().toISOString().slice(0, 10), odometer_km: '', cost_rupees: '',
+  service_type: '', service_date: indiaDate(), odometer_km: '', cost_rupees: '',
   next_service_due_km: '', notes: '',
 };
 const vehicleLabel = (key: string) => vehicleTypes.find(([value]) => value === key)?.[1] ?? key;
@@ -231,7 +232,7 @@ export default function AdminFleet() {
                 setMaintenanceForm({ ...initialMaintenance, odometer_km: String(vehicle.odometer_km) });
               }} />
             </View>
-            {vehicle.maintenance_logs.slice().reverse().map((entry) => <View key={entry.maintenance_id} style={{ borderTopWidth: 1, borderTopColor: colors.divider, marginTop: space.sm, paddingTop: space.sm }}>
+            {vehicle.maintenance_logs.slice().sort((a, b) => b.service_date.localeCompare(a.service_date)).map((entry) => <View key={entry.maintenance_id} style={{ borderTopWidth: 1, borderTopColor: colors.divider, marginTop: space.sm, paddingTop: space.sm }}>
               <Text style={{ color: colors.onSurface, fontWeight: '600' }}>{entry.service_type} · {entry.service_date}</Text>
               <Text style={{ color: colors.muted, fontSize: 13 }}>{entry.odometer_km.toLocaleString('en-IN')} km · {currency(entry.cost_paise / 100)}{entry.next_service_due_km ? ` · Next service at ${entry.next_service_due_km.toLocaleString('en-IN')} km` : ''}</Text>
               {entry.notes ? <Text style={{ color: colors.muted, fontSize: 13 }}>{entry.notes}</Text> : null}

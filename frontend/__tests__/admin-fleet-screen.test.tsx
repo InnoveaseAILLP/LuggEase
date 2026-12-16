@@ -5,6 +5,8 @@ import { useAuth } from '../src/auth';
 import { api } from '../src/api';
 import { useQuery } from '@tanstack/react-query';
 
+const mockToast = jest.fn();
+
 jest.mock('../src/auth', () => ({ useAuth: jest.fn() }));
 jest.mock('../src/api', () => ({ api: jest.fn() }));
 jest.mock('@tanstack/react-query', () => ({
@@ -28,11 +30,11 @@ jest.mock('../src/components/ui', () => {
     Card: (props: any) => ReactRuntime.createElement(Native.View, { testID: props.testID }, props.children),
     Input: (props: any) => ReactRuntime.createElement(Native.TextInput, { ...props, accessibilityLabel: props.label }),
     Row: (props: any) => ReactRuntime.createElement(Native.Text, null, `${props.label}: ${props.value}`),
-    ScreenHeader: (props: any) => ReactRuntime.createElement(Native.Text, null, props.title),
+    ScreenHeader: (props: any) => ReactRuntime.createElement(Native.Pressable, {testID: 'fleet-screen-back', onPress: props.onBack}, ReactRuntime.createElement(Native.Text, null, props.title)),
     SectionTitle: (props: any) => ReactRuntime.createElement(Native.Text, null, props.children),
     inr: (value: number) => `₹${value}`,
     space: { sm: 8, md: 12, lg: 16 },
-    useToast: () => jest.fn(),
+    useToast: () => mockToast,
   };
 });
 
@@ -53,6 +55,7 @@ const data = {
 
 beforeEach(() => {
   jest.clearAllMocks();
+  mockToast.mockReset();
   (useAuth as jest.Mock).mockReturnValue({ user: { role: 'admin' } });
   (useQuery as jest.Mock).mockReturnValue({ data, isLoading: false, isRefetching: false });
   (api as jest.Mock).mockResolvedValue({});
@@ -60,15 +63,22 @@ beforeEach(() => {
 
 test('admin can add fleet vehicles and append maintenance records', async () => {
   const view = render(<AdminFleet />);
+  await expect((useQuery as jest.Mock).mock.calls[0][0].queryFn()).resolves.toEqual({});
+  expect(api).toHaveBeenCalledWith('/admin/fleet');
+  (api as jest.Mock).mockClear();
+  fireEvent.press(view.getByTestId('fleet-screen-back'));
+  fireEvent.press(view.getByText('Vehicle inventory'));
   fireEvent.changeText(view.getByTestId('fleet-registration'), 'TN01BB4567');
   fireEvent.changeText(view.getByTestId('fleet-make'), 'Ashok Leyland');
   fireEvent.changeText(view.getByTestId('fleet-model'), 'Dost');
+  fireEvent.changeText(view.getByTestId('fleet-year'), '2025');
+  fireEvent.changeText(view.getByTestId('fleet-odometer'), '12000');
   fireEvent.press(view.getByText('Driver One'));
   fireEvent.press(view.getByTestId('add-fleet-vehicle'));
 
   await waitFor(() => expect(api).toHaveBeenCalledWith('/admin/vehicles', { body: expect.objectContaining({
     registration_number: 'TN01BB4567', vehicle_type: 'mini_truck', make: 'Ashok Leyland', model: 'Dost',
-    year: expect.any(Number), odometer_km: 0, partner_id: 'partner-1',
+    year: 2025, odometer_km: 12000, partner_id: 'partner-1',
   }) }));
 
   fireEvent.press(view.getByText('Add service'));
@@ -89,10 +99,86 @@ test('settlements are recorded for the linked delivery partner with a UTR', asyn
   await waitFor(() => expect(api).toHaveBeenCalledWith('/admin/orders/order-1/settle', { body: { utr: 'ABC123456' } }));
 });
 
+test('maintenance history is displayed in service-date order', () => {
+  const withHistory = {
+    ...data,
+    vehicles: [{
+      ...data.vehicles[0],
+      maintenance_logs: [
+        { maintenance_id: 'older', service_type: 'Brake check', service_date: '2026-02-01', odometer_km: 8000, cost_paise: 0 },
+        { maintenance_id: 'newer', service_type: 'Oil change', service_date: '2026-11-01', odometer_km: 12000, cost_paise: 0, next_service_due_km: 18000, notes: 'Filter replaced' },
+      ],
+    }],
+  };
+  (useQuery as jest.Mock).mockReturnValue({ data: withHistory, isLoading: false, isRefetching: false });
+  const view = render(<AdminFleet />);
+  const serviceRows = view.getAllByText(/(Oil change|Brake check) · 2026-/)
+    .map((node) => Array.isArray(node.props.children) ? node.props.children.join('') : node.props.children);
+  expect(serviceRows).toEqual(['Oil change · 2026-11-01', 'Brake check · 2026-02-01']);
+  expect(view.getByText('Filter replaced')).toBeTruthy();
+  expect(view.getByText(/Next service at 18,000 km/)).toBeTruthy();
+});
+
 test('non-admin users cannot view or request fleet records', () => {
   (useAuth as jest.Mock).mockReturnValue({ user: { role: 'customer' } });
   const view = render(<AdminFleet />);
   expect(view.getByText('Administrator access is required.')).toBeTruthy();
   expect((useQuery as jest.Mock).mock.calls[0][0].enabled).toBe(false);
+  expect(api).not.toHaveBeenCalled();
+});
+
+test('inventory rejects failed writes and creates an unassigned vehicle', async () => {
+  const view = render(<AdminFleet />);
+  fireEvent.changeText(view.getByTestId('fleet-registration'), 'TN01CC7890');
+  fireEvent.changeText(view.getByTestId('fleet-make'), 'Tata');
+  fireEvent.changeText(view.getByTestId('fleet-model'), 'Ace');
+  fireEvent.press(view.getByText('Unassigned'));
+  (api as jest.Mock).mockRejectedValueOnce(new Error('offline'));
+  fireEvent.press(view.getByTestId('add-fleet-vehicle'));
+  await waitFor(() => expect(mockToast).toHaveBeenCalledWith(expect.any(String), 'error'));
+
+  (api as jest.Mock).mockResolvedValueOnce({});
+  fireEvent.press(view.getByTestId('add-fleet-vehicle'));
+  await waitFor(() => expect(api).toHaveBeenLastCalledWith('/admin/vehicles', {body: expect.objectContaining({partner_id: null})}));
+});
+
+test('maintenance and settlement write failures are surfaced', async () => {
+  const view = render(<AdminFleet />);
+  fireEvent.press(view.getByText('Add service'));
+  fireEvent.press(view.getByText('Close form'));
+  fireEvent.press(view.getByText('Add service'));
+  fireEvent.changeText(view.getByTestId('fleet-service-type'), 'Oil change');
+  fireEvent.changeText(view.getByTestId('fleet-service-date'), '2026-11-30');
+  fireEvent.changeText(view.getByTestId('fleet-service-odometer'), '12500');
+  fireEvent.changeText(view.getByTestId('fleet-service-cost'), '100');
+  (api as jest.Mock).mockRejectedValueOnce(new Error('offline'));
+  fireEvent.press(view.getByTestId('save-maintenance-vehicle-1'));
+  await waitFor(() => expect(mockToast).toHaveBeenCalledWith(expect.any(String), 'error'));
+
+  fireEvent.changeText(view.getByTestId('fleet-next-service'), '18000');
+  fireEvent.changeText(view.getByTestId('fleet-service-notes'), 'Filter replaced');
+  (api as jest.Mock).mockResolvedValueOnce({});
+  fireEvent.press(view.getByTestId('save-maintenance-vehicle-1'));
+  await waitFor(() => expect(api).toHaveBeenCalledWith('/admin/vehicles/vehicle-1/maintenance', {body: expect.objectContaining({
+    next_service_due_km: 18000, notes: 'Filter replaced',
+  })}));
+  expect(mockToast).toHaveBeenCalledWith('Maintenance record added', 'success');
+
+  fireEvent.press(view.getByText('Payment settlements (1)'));
+  fireEvent.changeText(view.getByTestId('settlement-utr-order-1'), 'ABC123456');
+  (api as jest.Mock).mockRejectedValueOnce(new Error('offline'));
+  fireEvent.press(view.getByTestId('settle-order-order-1'));
+  await waitFor(() => expect(mockToast).toHaveBeenCalledWith(expect.any(String), 'error'));
+});
+
+test('settlements clearly report when no payout destination is on file', () => {
+  (useQuery as jest.Mock).mockReturnValue({data: {
+    ...data, partners: [], settlements: [{...data.settlements[0], partner_id: 'missing', partner_name: 'Unlinked partner'}],
+  }, isLoading: false, isRefetching: false});
+  const view = render(<AdminFleet />);
+  fireEvent.press(view.getByText('Payment settlements (1)'));
+  expect(view.getByText('Unlinked partner')).toBeTruthy();
+  expect(view.getByText('Transfer destination: No bank or UPI details on file')).toBeTruthy();
+  fireEvent.press(view.getByTestId('settle-order-order-1'));
   expect(api).not.toHaveBeenCalled();
 });
