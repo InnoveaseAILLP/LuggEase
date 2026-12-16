@@ -9,6 +9,16 @@ import assert from 'node:assert/strict';
 import {once} from 'node:events';
 import {buildSync} from 'esbuild';
 const root=path.resolve(scriptDirectory,'../..');
+const unsafeCharEscapes=Object.freeze({
+ '<':'\\u003C',
+ '>':'\\u003E',
+ '/':'\\u002F',
+ '\u2028':'\\u2028',
+ '\u2029':'\\u2029',
+});
+function escapeUnsafeChars(str){
+ return str.replace(/[<>\/\u2028\u2029]/g,char=>unsafeCharEscapes[char]);
+}
 const scratch=mkdtempSync(path.join(tmpdir(),'luggease-http-sit-'));
 const child=spawn(path.join(root,'.venv/bin/python'),[path.join(root,'backend/tests/system/tracking_server.py')],{cwd:path.join(root,'backend'),env:{...process.env,LUGGEASE_ALLOW_ISOLATED_SIT:'1'},stdio:['ignore','pipe','pipe']});
 let diagnostic='';child.stderr.on('data',chunk=>{diagnostic+=chunk.toString();});
@@ -20,7 +30,7 @@ async function run(){
  });
  const base=`http://127.0.0.1:${port}`;
  for(let i=0;i<40;i++){try{await fetch(base+'/api/health');break;}catch(error){if(i===39)throw error;await new Promise(resolve=>setTimeout(resolve,50));}}
- const envFile=path.join(scratch,'env.ts');writeFileSync(envFile,`export const baseUrl=()=>${JSON.stringify(base)};`);
+ const envFile=path.join(scratch,'env.ts');writeFileSync(envFile,`export const baseUrl=()=>${escapeUnsafeChars(JSON.stringify(base))};`);
  const bundle=path.join(scratch,'client.mjs');
  buildSync({stdin:{contents:"export {api,setTokenProvider} from './src/api';export {shareShipmentPosition} from './src/shipment-location';",resolveDir:path.join(root,'frontend')},tsconfig:path.join(root,'frontend/tsconfig.json'),bundle:true,platform:'node',format:'esm',outfile:bundle,alias:{'@/src/env':envFile},logLevel:'silent'});
  const {api,setTokenProvider,shareShipmentPosition}=await import(pathToFileURL(bundle).href);

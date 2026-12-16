@@ -1,9 +1,12 @@
 # LuggEase backend regression tests: auth, catalog, quote/GST pricing, orders, partner, admin, payments
+from html.parser import HTMLParser
 import os
 import uuid
+from pathlib import Path
+from urllib.parse import urlparse
+
 import pytest
 import requests
-from pathlib import Path
 from pymongo import MongoClient
 
 
@@ -170,7 +173,22 @@ def test_payment_create_razorpay():
     d = r.json()
     assert d["razorpay_order_id"].startswith("order_") and d["amount"] > 0 and "/api/payments/page/" in d["checkout_url"]
     page = requests.get(d["checkout_url"])
-    assert page.status_code == 200 and "checkout.razorpay.com" in page.text
+    assert page.status_code == 200
+
+    class ScriptSourceParser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.sources = []
+
+        def handle_starttag(self, tag, attrs):
+            if tag == "script":
+                src = dict(attrs).get("src")
+                if src:
+                    self.sources.append(src)
+
+    parser = ScriptSourceParser()
+    parser.feed(page.text)
+    assert any(urlparse(src).hostname == "checkout.razorpay.com" for src in parser.sources)
 
 
 def test_cancel_order():

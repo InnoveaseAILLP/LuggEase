@@ -1648,8 +1648,8 @@ async def checkout_page(rzp_order_id: str):
 <body><p>Opening secure Razorpay checkout...</p>
 <script src="https://checkout.razorpay.com/v1/checkout.js"></script>
 <script>
-var rzp = new Razorpay({{key:"{key_id}",amount:{o['amount_paise']},currency:"INR",name:"LuggEase",
-description:"Order {o['order_id']}",order_id:"{rzp_order_id}",callback_url:"{cb}",redirect:true,
+var rzp = new Razorpay({{key:{json.dumps(key_id)},amount:{o['amount_paise']},currency:"INR",name:"LuggEase",
+description:{json.dumps(f"Order {o['order_id']}")},order_id:{json.dumps(rzp_order_id)},callback_url:{json.dumps(cb)},redirect:true,
 prefill:{json.dumps({"name": o.get("customer_name") or "", "email": o["customer_email"], "contact": f"+91{o['customer_phone'][-10:]}" if o.get("customer_phone") else ""})},theme:{{color:"#CC5500"}},
 modal:{{ondismiss:function(){{window.ReactNativeWebView&&window.ReactNativeWebView.postMessage("dismissed")}}}}}});
 rzp.open();
