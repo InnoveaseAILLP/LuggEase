@@ -90,6 +90,17 @@ test('admin can add fleet vehicles and append maintenance records', async () => 
   }) }));
 });
 
+test('admin can mark a managed vehicle unavailable and sees status update failures', async () => {
+  const view = render(<AdminFleet />);
+  fireEvent.press(view.getByTestId('fleet-status-vehicle-1-maintenance'));
+  await waitFor(() => expect(api).toHaveBeenCalledWith('/admin/vehicles/vehicle-1', {
+    method: 'PATCH', body: {status: 'maintenance'},
+  }));
+  (api as jest.Mock).mockRejectedValueOnce(new Error('offline'));
+  fireEvent.press(view.getByTestId('fleet-status-vehicle-1-inactive'));
+  await waitFor(() => expect(mockToast).toHaveBeenCalledWith(expect.any(String), 'error'));
+});
+
 test('settlements are recorded for the linked delivery partner with a UTR', async () => {
   const view = render(<AdminFleet />);
   fireEvent.press(view.getByText('Payment settlements (1)'));

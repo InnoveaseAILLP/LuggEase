@@ -76,9 +76,24 @@ async def confirm_instalment(ctx,session,payment_id,signature,customer_id):
     except Exception: raise HTTPException(502,'Payment status could not be checked. Refresh payment status before retrying.') from None
     if pay.get('order_id')!=session['razorpay_order_id'] or pay.get('amount')!=session['amount_paise'] or pay.get('currency')!='INR' or pay.get('status') not in ('captured','authorized'):
         raise HTTPException(400,'Payment not completed or does not match the instalment.')
+    if order.get('fleet_reserved') and not await ctx.fleet_reservation(order['order_id']):
+        if pay['status']=='captured':
+            await ctx.db.payment_sessions.update_one(
+                {'session_key':session['session_key']},
+                {'$set':{'status':'captured_requires_refund_review','payment_id':payment_id,
+                         'captured_at':ctx.iso(ctx.now_utc())}},
+            )
+        raise HTTPException(409,'The fleet reservation expired. Support must reconcile any payment already received.')
     if pay['status']=='authorized':
         try: await asyncio.to_thread(provider.payment.capture,payment_id,session['amount_paise'],{'currency':'INR'})
         except Exception: raise HTTPException(502,'Payment capture could not be confirmed. Refresh before retrying.') from None
+    if order.get('fleet_reserved') and not await ctx.confirm_fleet_reservation(order['order_id']):
+        await ctx.db.payment_sessions.update_one(
+            {'session_key':session['session_key']},
+            {'$set':{'status':'captured_requires_refund_review','payment_id':payment_id,
+                     'captured_at':ctx.iso(ctx.now_utc())}},
+        )
+        raise HTTPException(409,'Payment was captured after the fleet reservation expired. Support must reconcile or refund it; the booking was not confirmed.')
     n=ctx.iso(ctx.now_utc());stage=session['stage'];amount=session['amount_paise']
     entry={'provider':'razorpay','payment_id':payment_id,'razorpay_order_id':session['razorpay_order_id'],
         'stage':stage,'amount_paise':amount,'method':pay.get('method'),'paid_at':n}

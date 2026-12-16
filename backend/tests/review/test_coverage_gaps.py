@@ -406,6 +406,14 @@ async def test_server_auth_geo_and_quote_edge_branches(app, monkeypatch):
     with pytest.raises(HTTPException) as error:
         server.compute_quote(quote_body_model.model_copy(update={"service_category": ""}))
     assert error.value.status_code == 400
+    with pytest.raises(HTTPException) as error:
+        server.compute_quote(quote_body_model.model_copy(update={"vehicle_key": "two_wheeler"}))
+    assert error.value.status_code == 400
+    with pytest.raises(HTTPException) as error:
+        server.compute_quote(
+            quote_body_model.model_copy(update={"vehicle_key": "two_wheeler"}),
+            available_vehicle_keys={"mini_truck"})
+    assert error.value.status_code == 409
     assert (await server.me({"user_id": "u", "email": "u@example.com"}))["user_id"] == "u"
 
     with pytest.raises(HTTPException) as error:

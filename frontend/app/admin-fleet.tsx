@@ -39,6 +39,7 @@ type FleetVehicle = {
   year: number;
   odometer_km: number;
   partner_id?: string | null;
+  status?: 'available' | 'maintenance' | 'inactive';
   maintenance_logs: Maintenance[];
 };
 type Settlement = {
@@ -152,6 +153,19 @@ export default function AdminFleet() {
     }
   };
 
+  const setVehicleStatus = async (vehicle: FleetVehicle, status: NonNullable<FleetVehicle['status']>) => {
+    setBusy(`${vehicle.vehicle_id}-status`);
+    try {
+      await api(`/admin/vehicles/${encodeURIComponent(vehicle.vehicle_id)}`, { method: 'PATCH', body: { status } });
+      toast('Vehicle availability updated', 'success');
+      await queryClient.invalidateQueries({ queryKey: ['admin-fleet'] });
+    } catch (error) {
+      toast(getErrorMessage(error), 'error');
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const recordSettlement = async (order: Settlement) => {
     const utr = (utrByOrder[order.order_id] ?? '').trim();
     setBusy(order.order_id);
@@ -224,6 +238,22 @@ export default function AdminFleet() {
             <Text style={{ color: colors.onSurfaceTertiary, marginTop: 3 }}>{vehicle.year} {vehicle.make} {vehicle.model} · {vehicleLabel(vehicle.vehicle_type)}</Text>
             <Row label="Assigned delivery partner" value={partner?.name ?? 'Unassigned'} />
             {partner?.city ? <Row label="Partner city" value={partner.city} /> : null}
+            <Text style={{ color: colors.muted, fontSize: 13 }}>Booking availability</Text>
+            <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: space.sm }}>
+              {([
+                ['available', 'Available'],
+                ['maintenance', 'In maintenance'],
+                ['inactive', 'Inactive'],
+              ] as const).map(([status, label]) => (
+                <Pressable key={status} testID={`fleet-status-${vehicle.vehicle_id}-${status}`}
+                  accessibilityRole="button" accessibilityState={{ selected: (vehicle.status ?? 'available') === status }}
+                  disabled={busy === `${vehicle.vehicle_id}-status` || (vehicle.status ?? 'available') === status}
+                  onPress={() => { void setVehicleStatus(vehicle, status); }}
+                  style={{ borderWidth: 1, borderColor: (vehicle.status ?? 'available') === status ? colors.brandPrimary : colors.border, borderRadius: 12, padding: 10, backgroundColor: (vehicle.status ?? 'available') === status ? colors.brandTertiary : colors.surfaceSecondary, opacity: busy === `${vehicle.vehicle_id}-status` ? 0.6 : 1 }}>
+                  <Text style={{ color: (vehicle.status ?? 'available') === status ? colors.brandPrimary : colors.onSurface }}>{label}</Text>
+                </Pressable>
+              ))}
+            </View>
             <Row label="Current odometer" value={`${vehicle.odometer_km.toLocaleString('en-IN')} km`} />
             <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginTop: space.sm }}>
               <Text style={{ color: colors.onSurface, fontWeight: '700' }}>Maintenance history · {vehicle.maintenance_logs.length}</Text>

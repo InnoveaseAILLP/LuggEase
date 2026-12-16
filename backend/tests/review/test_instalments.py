@@ -4,6 +4,7 @@ import hmac
 from types import SimpleNamespace
 import pytest
 import server
+from unittest.mock import AsyncMock
 from instalments import payment_plan
 from test_api_integration import app,enroll,headers,quote_body  # noqa:F401
 
@@ -126,6 +127,46 @@ async def test_late_capture_after_cancellation_is_reconciliation_not_order_reviv
     current=await db.orders.find_one({'order_id':oid})
     assert current['status']=='cancelled' and current['payment_plan']['paid_paise']==0
     session=await db.payment_sessions.find_one({'razorpay_order_id':a['razorpay_order_id']})
+    assert session['status']=='captured_requires_refund_review'
+
+
+@pytest.mark.asyncio
+async def test_payment_creation_rejects_expired_or_unextendable_fleet_hold(app,monkeypatch):
+    client,db=app;o,_,_=await booking(client);provider(monkeypatch);oid=o['order_id']
+    reservation=await db.fleet_reservations.find_one({'order_id':oid})
+    await db.fleet_reservations.update_one({'order_id':oid},{'$set':{'expires_at':'2000-01-01T00:00:00+00:00'}})
+    expired=await client.post('/api/payments/create',headers=headers('alice'),json={'order_id':oid,'stage':'advance'})
+    assert expired.status_code==409
+    await db.fleet_reservations.update_one({'order_id':oid},{'$set':{
+        'status':'held','expires_at':server.iso(server.now_utc()+server.timedelta(minutes=5)),
+    }})
+    monkeypatch.setattr(server,'extend_fleet_reservation',AsyncMock(return_value=False))
+    race=await client.post('/api/payments/create',headers=headers('alice'),json={'order_id':oid,'stage':'advance'})
+    assert race.status_code==409
+    assert reservation['status']=='held'
+
+
+@pytest.mark.asyncio
+async def test_captured_payment_without_confirmable_fleet_or_open_order_requires_review(app,monkeypatch):
+    client,db=app;o,_,_=await booking(client);_,payments,_=provider(monkeypatch);oid=o['order_id']
+    confirm_reservation=server.confirm_fleet_reservation
+    a=(await client.post('/api/payments/create',headers=headers('alice'),json={'order_id':oid,'stage':'advance'})).json()
+    monkeypatch.setattr(server,'confirm_fleet_reservation',AsyncMock(return_value=False))
+    failed=await client.post('/api/payments/verify',headers=headers('alice'),json=receipt(a,payments))
+    assert failed.status_code==409
+    session=await db.payment_sessions.find_one({'razorpay_order_id':a['razorpay_order_id']})
+    assert session['status']=='captured_requires_refund_review'
+
+    next_order,_,_=await booking(client)
+    balance=(await client.post('/api/payments/create',headers=headers('alice'),
+                               json={'order_id':next_order['order_id'],'stage':'advance'})).json()
+    receipt(balance,payments,'pay_order_changed')
+    await db.orders.update_one({'order_id':next_order['order_id']},{'$set':{'status':'cancelled'}})
+    monkeypatch.setattr(server,'confirm_fleet_reservation',confirm_reservation)
+    changed=await client.post('/api/payments/verify',headers=headers('alice'),
+                              json=receipt(balance,payments,'pay_order_changed'))
+    assert changed.status_code==409
+    session=await db.payment_sessions.find_one({'razorpay_order_id':balance['razorpay_order_id']})
     assert session['status']=='captured_requires_refund_review'
 
 
