@@ -4,4 +4,4 @@ pytest-asyncio>=0.24,<2
 mongomock-motor>=0.0.34,<1
 pytest-xdist>=3.6,<4
 
-pypdf==7.1.0
+pypdf==7.2.0

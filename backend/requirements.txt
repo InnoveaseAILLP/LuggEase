@@ -14,6 +14,6 @@ firebase-admin>=6.6,<8
 
 reportlab[shaping]==5.1.0
 
-pypdf==7.1.0
+pypdf==7.2.0
 
 tzdata==2026.6
